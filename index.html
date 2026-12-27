@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Domis Coin-Terminal</title>
+<meta name="claude:search" content="Ein Übungs-Terminal für Memecoin-Trading mit Spielgeld und Live-Daten. Es scannt neue Pump.fun-Coins, prüft Volumen und Rug-Risiko, kauft, sichert Gewinne, setzt Stop-Loss und führt ein Protokoll.">
+<style>
+:root{color-scheme:light;--bg:#eef2f1;--card:#fff;--ink:#12262b;--mute:#566b70;--line:#c9d6d4;--acc:#0b6e8a;--up:#13794a;--down:#b3362b;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0f1f26;--card:#162b33;--ink:#e3efee;--mute:#93aaae;--line:#29434c;--acc:#4cc3dd;--up:#5bd199;--down:#ff8a7a}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#0f1f26;--card:#162b33;--ink:#e3efee;--mute:#93aaae;--line:#29434c;--acc:#4cc3dd;--up:#5bd199;--down:#ff8a7a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif;padding:14px;max-width:720px;margin-inline:auto}
+h1{font-size:1.3rem;margin:0 0 4px}h2{font-size:1rem;margin:18px 0 6px}
+p{margin:0 0 10px;color:var(--mute)}
+label{display:block;margin:10px 0 4px}
+input,button{font:inherit;width:100%;padding:10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+button{background:var(--acc);border-color:var(--acc);color:var(--bg);font-weight:600;margin-top:12px}
+.row{display:flex;gap:8px}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.stats div,.item{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+.stats b{display:block;font-size:1.15rem;font-variant-numeric:tabular-nums}
+.item{margin-bottom:6px;display:flex;justify-content:space-between;gap:8px}
+.up{color:var(--up)}.down{color:var(--down)}
+#log{max-height:240px;overflow:auto;font-size:.85rem;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Domis Coin-Terminal</h1>
+<p>Echte Pump.fun-Launches, Spielgeld. Es wird nichts Echtes gehandelt. Bildschirm anlassen.</p>
+
+<form id="setup" novalidate>
+<label for="w">Welches Wallet willst du benutzen?</label>
+<input id="w" placeholder="Name oder öffentliche Adresse" autocomplete="off">
+<p>Nie Seed-Phrase oder Private Key eingeben.</p>
+<label for="cap">Startkapital (€)</label>
+<input id="cap" type="number" inputmode="decimal" min="10">
+<label for="max">Wie viel Verlust kannst du verkraften? (€)</label>
+<input id="max" type="number" inputmode="decimal" min="1">
+<p id="err" class="down" role="alert"></p>
+<button>Terminal starten</button>
+</form>
+
+<main id="term" hidden>
+<p id="who"></p>
+<div class="stats">
+<div>Kontowert<b id="eq"></b></div><div>Gewinn/Verlust<b id="pl"></b></div>
+<div>Cash<b id="cash"></b></div><div>Verlustlimit<b id="lim"></b></div>
+</div>
+<div class="row"><button id="pause" type="button">Pausieren</button><button id="exit" type="button">Alles verkaufen</button></div>
+<h2>Offene Positionen</h2><div id="pos"></div>
+<h2>Scanner</h2><div id="scan"></div>
+<h2>Protokoll</h2><div id="log"></div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+const R=(a,b)=>a+Math.random()*(b-a);
+const eur=n=>n.toLocaleString('de-AT',{style:'currency',currency:'EUR'});
+let S,timer;
+
+function log(t){const d=document.createElement('div');d.textContent=new Date().toLocaleTimeString('de-AT')+'  '+t;$('log').prepend(d);if($('log').children.length>150)$('log').lastChild.remove()}
+
+// 1 Scanner: echte Pump.fun-Launches über PumpPortal, Kurse über DexScreener
+let ws,busy=false;
+function connect(){
+  ws=new WebSocket('wss://pumpportal.fun/api/data');
+  ws.onopen=()=>{ws.send(JSON.stringify({method:'subscribeNewToken'}));log('Live-Verbindung steht')};
+  ws.onmessage=e=>{
+    let t;try{t=JSON.parse(e.data)}catch{return}
+    if(!S.run||!t.mint||t.txType!=='create'||(t.pool&&t.pool!=='pump'))return;
+    // 3 Rug-Check zuerst: Anteil, den der Ersteller selbst gekauft hat
+    const dev=(t.initialBuy||0)/1e9*100;
+    const c={mint:t.mint,name:String(t.symbol||t.mint.slice(0,6)).slice(0,14),born:Date.now(),dev};
+    if(!(dev<=8))return seen(c.name,'Rug-Risiko: Ersteller hält '+dev.toFixed(0)+' %');
+    S.watch.push(c);if(S.watch.length>60)S.watch.shift();
+  };
+  ws.onclose=()=>{if(!S.done){log('Verbindung weg, neuer Versuch in 5 s');setTimeout(()=>{if(!S.done&&ws.readyState===3)connect()},5000)}};
+}
+function seen(name,verdict){S.seen=[{name,verdict},...S.seen].slice(0,6);draw()}
+const equity=()=>S.cash+S.pos.reduce((s,p)=>s+p.qty*p.price,0);
+// 4 Positionsgröße: höchstens 20 % des Kontowerts
+const size=()=>Math.min(equity()*.2,S.cash);
+// 5 Executor (simuliert, 3 % Gebühr und Slippage je Seite)
+function buy(c,price){const eurIn=size();if(eurIn<2)return;S.cash-=eurIn;S.pos.push({mint:c.mint,name:c.name,price,entry:price,qty:eurIn*.97/price,half:false,at:Date.now()});log('Papierkauf '+c.name+' für '+eur(eurIn)+', CA '+c.mint)}
+function sell(p,part,why){const q=p.qty*part,out=q*p.price*.97;S.cash+=out;p.qty-=q;log(why+': '+p.name+' verkauft für '+eur(out));if(part===1)S.pos.splice(S.pos.indexOf(p),1)}
+function stop(why){S.run=false;S.done=true;[...S.pos].forEach(p=>sell(p,1,why));clearInterval(timer);ws.close();log('Terminal gestoppt ('+why+')');$('pause').textContent='Neu einrichten';$('exit').hidden=true;draw()}
+
+async function quotes(mints){
+  const best={};
+  for(let i=0;i<mints.length;i+=30){
+    const r=await fetch('https://api.dexscreener.com/tokens/v1/solana/'+mints.slice(i,i+30).join(','));
+    if(!r.ok)throw Error(r.status);
+    for(const x of await r.json()){
+      const m=x.baseToken.address,n=(x.txns?.m5?.buys||0)+(x.txns?.m5?.sells||0);
+      if(+x.priceUsd>0&&(!best[m]||n>best[m].n))best[m]={price:+x.priceUsd,n,buys:x.txns?.m5?.buys||0,sells:x.txns?.m5?.sells||0};
+    }
+  }
+  return best;
+}
+async function tick(){
+  if(!S.run||busy)return;busy=true;const run=S;
+  try{
+    S.watch=S.watch.filter(c=>Date.now()-c.born<3e5);
+    const due=S.watch.filter(c=>Date.now()-c.born>6e4);
+    const q=await quotes([...S.pos,...due].map(x=>x.mint));
+    if(run!==S||!S.run)return;
+    for(const p of [...S.pos]){
+      if(!q[p.mint])continue;
+      p.price=q[p.mint].price;p.at=Date.now();
+      const chg=p.price/p.entry-1;
+      // 6 Stop-Loss, 7 Gewinnmitnahme
+      if(chg<=-.25)sell(p,1,'Stop-Loss bei '+(chg*100).toFixed(0)+' %');
+      else if(chg>=1)sell(p,1,'Gewinn +100 %');
+      else if(chg>=.5&&!p.half){p.half=true;sell(p,.5,'Teilgewinn +50 %')}
+    }
+    if(S.cap-equity()>=S.max)return stop('Verlustlimit');
+    // 2 Volumenanalyse: ab 60 s Alter
+    for(const c of due){
+      const d=q[c.mint];
+      if(!d||d.buys<30||d.buys<d.sells*1.3||S.pos.length>=5)continue;
+      S.watch.splice(S.watch.indexOf(c),1);seen(c.name,'bestanden');buy(c,d.price);
+    }
+  }catch(e){log('Kursabfrage fehlgeschlagen ('+e.message+')')}
+  finally{busy=false;draw()}
+}
+
+function item(a,b,cls){const d=document.createElement('div');d.className='item';const x=document.createElement('span'),y=document.createElement('span');x.textContent=a;y.textContent=b;y.className=cls||'';d.append(x,y);return d}
+function draw(){
+  const e=equity(),g=e-S.cap;
+  $('eq').textContent=eur(e);$('pl').textContent=eur(g);$('pl').className=g<0?'down':'up';
+  $('cash').textContent=eur(S.cash);$('lim').textContent=eur(S.max);
+  $('pos').replaceChildren(...S.pos.map(p=>{const c=p.price/p.entry-1;return item(p.name+', '+eur(p.qty*p.price),(c*100).toFixed(1)+' %'+(Date.now()-p.at>6e4?' (Kurs veraltet)':''),c<0?'down':'up')}));
+  if(!S.pos.length)$('pos').textContent='Noch keine Position.';
+  $('scan').replaceChildren(...S.seen.map(s=>item(s.name,s.verdict,s.verdict==='bestanden'?'up':'down')));
+}
+
+$('setup').onsubmit=ev=>{
+  ev.preventDefault();
+  const w=$('w').value.trim(),cap=+$('cap').value,max=+$('max').value;
+  const secret=w.split(/\s+/).length>=12||/^(0x)?[0-9a-f]{64}$/i.test(w)||/^[1-9A-HJ-NP-Za-km-z]{64,}$/.test(w)||w.startsWith('[');
+  if(secret){$('w').value='';$('err').textContent='Das sieht nach einem geheimen Schlüssel aus. Gib nur Name oder öffentliche Adresse ein.';return}
+  if(!w||!(cap>=10)||!(max>0&&max<=cap)){$('err').textContent='Bitte Wallet, Startkapital ab 10 € und ein Verlustlimit bis höchstens zum Startkapital angeben.';return}
+  $('err').textContent='';
+  S={cap,max,cash:cap,pos:[],seen:[],watch:[],run:true,done:false};
+  $('setup').hidden=true;$('term').hidden=false;$('exit').hidden=false;$('pause').textContent='Pausieren';
+  $('who').textContent='Wallet: '+w;$('log').replaceChildren();log('Start mit '+eur(cap)+', Verlustlimit '+eur(max));
+  busy=false;connect();timer=setInterval(tick,5000);
+};
+$('pause').onclick=()=>{
+  if(S.done){$('term').hidden=true;$('setup').hidden=false;return}
+  S.run=!S.run;$('pause').textContent=S.run?'Pausieren':'Fortsetzen';log(S.run?'Fortgesetzt':'Pausiert (auch Stop-Loss ruht)');
+};
+$('exit').onclick=()=>{if(!S.done)stop('Manuell verkauft')};
+</script>
+</body>
+</html>
